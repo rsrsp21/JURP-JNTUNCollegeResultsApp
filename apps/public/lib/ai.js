@@ -1,4 +1,6 @@
 import 'server-only';
+import { createSign } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 
 import {
   getStudentResults,
@@ -10,6 +12,117 @@ import { envValue } from './env';
 const rollPattern = /(?<![A-Z0-9])\d{5}A[A-Z0-9]{4}(?![A-Z0-9])/gi;
 const academicKeywords = new Set('result results semester sem sgpa cgpa grade grades credit credits backlog backlogs fail failed supply supplementary performance subject subjects download pdf toppers topper rank branch batch regulation improve best weak attention honors minor roll number marks academic history portal compare comparison vs versus notification notifications released feature features name email id card upload verify verified approval approved pending updates'.split(' '));
 const greetings = new Set(['hi', 'hello', 'hey', 'help']);
+let cachedVertexToken;
+let vertexTokenExpiry = 0;
+
+function envFlag(name) {
+  return ['1', 'true', 'yes', 'on'].includes(envValue(name).toLowerCase());
+}
+
+export async function generateGeminiContent({ contents, config }) {
+  const model = getGeminiModel();
+  const vertex = envFlag('GEMINI_USE_VERTEX');
+  let url;
+  const headers = { 'Content-Type': 'application/json' };
+  if (vertex) {
+    const credentials = getVertexCredentials();
+    const project = envValue('GOOGLE_CLOUD_PROJECT') || credentials?.project_id;
+    if (!project) throw new Error('GOOGLE_CLOUD_PROJECT is required when GEMINI_USE_VERTEX is enabled.');
+    const location = envValue('GOOGLE_CLOUD_LOCATION') || 'global';
+    url = `https://${location === 'global' ? 'aiplatform' : `${location}-aiplatform`}.googleapis.com/v1/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodeURIComponent(model)}:generateContent`;
+  } else {
+    const apiKey = envValue('GEMINI_API_KEY');
+    if (!apiKey) throw new Error('GEMINI_API_KEY is not configured');
+    url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    headers['x-goog-api-key'] = apiKey;
+  }
+  let lastError;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      if (vertex) headers.Authorization = `Bearer ${await getVertexAccessToken()}`;
+      const generationConfig = Object.fromEntries(Object.entries(config).filter(([key]) => key !== 'systemInstruction'));
+      const response = await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          contents,
+          ...(config.systemInstruction ? { systemInstruction: { parts: [{ text: config.systemInstruction }] } } : {}),
+          generationConfig
+        }),
+        cache: 'no-store'
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw Object.assign(new Error(data.error?.message || `Gemini API request failed: HTTP ${response.status}`), { status: response.status });
+      return { text: (data.candidates?.[0]?.content?.parts || []).map((part) => part.text || '').join('\n') };
+    } catch (error) {
+      lastError = error;
+      if (!isTransientAiError(error) || attempt === 2) break;
+      await new Promise((resolve) => setTimeout(resolve, (800 * (2 ** attempt)) + Math.random() * 350));
+    }
+  }
+  if (isTransientAiError(lastError)) throw new Error('The AI model is temporarily busy. Please try again in a minute.', { cause: lastError });
+  throw lastError;
+}
+
+function getVertexCredentials() {
+  const encoded = envValue('GOOGLE_CREDENTIALS_BASE64');
+  if (encoded) return JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+  const credentialsPath = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  if (credentialsPath) return JSON.parse(readFileSync(credentialsPath, 'utf8'));
+  return null;
+}
+
+async function getVertexAccessToken() {
+  if (cachedVertexToken && Date.now() < vertexTokenExpiry - 60_000) return cachedVertexToken;
+  const credentials = getVertexCredentials();
+  if (credentials?.client_email && credentials?.private_key) {
+    const now = Math.floor(Date.now() / 1000);
+    const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+    const unsigned = `${encode({ alg: 'RS256', typ: 'JWT' })}.${encode({ iss: credentials.client_email, scope: 'https://www.googleapis.com/auth/cloud-platform', aud: credentials.token_uri || 'https://oauth2.googleapis.com/token', iat: now, exp: now + 3600 })}`;
+    const signer = createSign('RSA-SHA256');
+    signer.update(unsigned);
+    const assertion = `${unsigned}.${signer.sign(credentials.private_key, 'base64url')}`;
+    const tokenResponse = await fetch(credentials.token_uri || 'https://oauth2.googleapis.com/token', {
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion })
+    });
+    const tokenData = await tokenResponse.json().catch(() => ({}));
+    if (!tokenResponse.ok || !tokenData.access_token) throw new Error(tokenData.error_description || 'Could not authenticate with the Vertex service account.');
+    cachedVertexToken = tokenData.access_token;
+    vertexTokenExpiry = Date.now() + Number(tokenData.expires_in || 3600) * 1000;
+    return cachedVertexToken;
+  }
+  if (credentials?.refresh_token && credentials?.client_id) {
+    const tokenResponse = await fetch(credentials.token_uri || 'https://oauth2.googleapis.com/token', {
+      method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: credentials.refresh_token,
+        client_id: credentials.client_id,
+        client_secret: credentials.client_secret || ''
+      })
+    });
+    const tokenData = await tokenResponse.json().catch(() => ({}));
+    if (!tokenResponse.ok || !tokenData.access_token) throw new Error(tokenData.error_description || 'Could not refresh Application Default Credentials.');
+    cachedVertexToken = tokenData.access_token;
+    vertexTokenExpiry = Date.now() + Number(tokenData.expires_in || 3600) * 1000;
+    return cachedVertexToken;
+  }
+
+  const metadataResponse = await fetch('http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token', {
+    headers: { 'Metadata-Flavor': 'Google' }
+  });
+  const metadata = await metadataResponse.json().catch(() => ({}));
+  if (!metadataResponse.ok || !metadata.access_token) throw new Error('Vertex credentials are unavailable. Set GOOGLE_CREDENTIALS_BASE64 or use Application Default Credentials.');
+  cachedVertexToken = metadata.access_token;
+  vertexTokenExpiry = Date.now() + Number(metadata.expires_in || 3600) * 1000;
+  return cachedVertexToken;
+}
+
+function isTransientAiError(error) {
+  const status = Number(error?.status || error?.code);
+  return [408, 429, 500, 502, 503, 504].includes(status) || /timeout|temporarily unavailable|resource exhausted/i.test(String(error?.message || ''));
+}
 
 export function extractAllRollNumbers(text = '') {
   return Array.from(new Set((text.match(rollPattern) || []).map((item) => item.toUpperCase())));
@@ -207,8 +320,7 @@ export function buildDirectComparisonAnswer(context) {
 }
 
 export async function callGemini(question, context, history = [], maxTokens = 2000) {
-  const apiKey = envValue('GEMINI_API_KEY');
-  if (!apiKey) return { error: 'GEMINI_API_KEY is not configured' };
+  if (!envFlag('GEMINI_USE_VERTEX') && !envValue('GEMINI_API_KEY')) return { error: 'GEMINI_API_KEY is not configured' };
 
   const model = getGeminiModel();
   const systemInstruction = `
@@ -240,30 +352,20 @@ ${JSON.stringify(context)}
     { role: 'user', parts: [{ text: question }] }
   ];
 
-  const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey
-    },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: systemInstruction }] },
+  try {
+    const response = await generateGeminiContent({
       contents,
-      generationConfig: { temperature: 0.1, topP: 0.95, maxOutputTokens: maxTokens }
-    }),
-    cache: 'no-store'
-  });
-
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    return { error: data.error?.message || `Gemini API request failed: HTTP ${response.status}` };
+      config: { systemInstruction, temperature: 0.1, topP: 0.95, maxOutputTokens: maxTokens }
+    });
+    const answer = String(response.text || '').trim();
+    return answer ? { answer, model } : { error: 'Gemini returned an empty response' };
+  } catch (error) {
+    return { error: error.message || 'Gemini API request failed' };
   }
-  const answer = (data.candidates?.[0]?.content?.parts || []).map((part) => part.text || '').join('\n').trim();
-  return answer ? { answer, model } : { error: 'Gemini returned an empty response' };
 }
 
 export function getGeminiModel() {
-  const configured = envValue('GEMINI_MODEL') || 'gemini-2.5-flash';
+  const configured = envValue('GEMINI_MODEL_NAME', 'GEMINI_MODEL') || 'gemini-2.5-flash';
   return configured === 'gemini-3-flash' ? 'gemini-2.5-flash' : configured;
 }
 

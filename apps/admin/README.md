@@ -89,6 +89,14 @@ Copy `.env.example` to `.env` and fill in the values you need.
 | `PORTAL_DB_CACHE_TTL_SECONDS` | Optional | Cache TTL for D1-backed portal queries. |
 | `GEMINI_API_KEY` | For AI | API key used by Ask AI endpoints. |
 | `GEMINI_MODEL` | Optional | Gemini model name. Defaults to `gemini-2.5-flash`. |
+| `GEMINI_MODEL_NAME` | Optional | Alias for `GEMINI_MODEL`, accepted for compatibility with the other app's environment naming. Takes precedence if both are set. |
+| `GEMINI_USE_VERTEX` | Optional | Set to `true` to route Ask AI through Vertex AI. Defaults to `false` (AI Studio). |
+| `GOOGLE_CLOUD_PROJECT` | For Vertex AI | Google Cloud project with Vertex AI enabled; required unless the service account JSON provides `project_id`. |
+| `GOOGLE_CLOUD_LOCATION` | Optional for Vertex AI | Vertex AI location. Defaults to `global`. |
+| `GOOGLE_CREDENTIALS_BASE64` | For Vertex AI | Base64-encoded service account JSON with Vertex AI permissions. Leave blank when running with Application Default Credentials on Google Cloud. |
+| `GOOGLE_APPLICATION_CREDENTIALS` | Optional for Vertex AI | Path to a Google ADC credential JSON file when not using base64 credentials or a Google Cloud runtime identity. |
+
+To use Vertex, set `GEMINI_USE_VERTEX=true` and configure the project and credentials in the server environment. Store the base64 credential value as a secret, not in source control.
 | `PUBLIC_APP_URL` | Optional | Public portal base URL used for cross-links. |
 | `BREVO_API_KEY` | For notification emails | API key from [brevo.com](https://app.brevo.com) (Settings -> SMTP & API -> API Keys). Without it (and `BREVO_FROM_EMAIL`), adding a notification just skips the email step. |
 | `BREVO_FROM_EMAIL` | For notification emails | Sender address verified in Brevo (Settings -> Senders & IP -> Senders - just click the confirmation link Brevo emails you, no domain/DNS needed). |

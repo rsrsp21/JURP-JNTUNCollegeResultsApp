@@ -99,6 +99,14 @@ Copy `.env.example` to `.env.local` for local development.
 | `D1_QUERY_CACHE_TTL_MS` | Optional | In-memory cache TTL for D1 SELECT queries. |
 | `GEMINI_API_KEY` | For AI | Enables `/api/ask-ai` and `/api/chat-ai`. |
 | `GEMINI_MODEL` | Optional | Gemini model name. Defaults to `gemini-2.5-flash`. |
+| `GEMINI_MODEL_NAME` | Optional | Alias for `GEMINI_MODEL`, accepted for compatibility with the other app's environment naming. Takes precedence if both are set. |
+| `GEMINI_USE_VERTEX` | Optional | Set to `true` to route Ask AI, chat, and ID verification through Vertex AI. Defaults to `false` (AI Studio). |
+| `GOOGLE_CLOUD_PROJECT` | For Vertex AI | Google Cloud project with Vertex AI enabled; required unless the service account JSON provides `project_id`. |
+| `GOOGLE_CLOUD_LOCATION` | Optional for Vertex AI | Vertex AI location. Defaults to `global`. |
+| `GOOGLE_CREDENTIALS_BASE64` | For Vertex AI | Base64-encoded service account JSON with Vertex AI permissions. On Google Cloud runtimes, leave blank to use the attached service account. |
+| `GOOGLE_APPLICATION_CREDENTIALS` | Optional for Vertex AI | Path to an ADC credential JSON file when not using `GOOGLE_CREDENTIALS_BASE64` or a Google Cloud runtime identity. |
+
+For Vertex AI, set `GEMINI_USE_VERTEX=true`, `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CREDENTIALS_BASE64` in the server environment. Keep `GEMINI_API_KEY` only if you may switch back to AI Studio. Base64-encode the full service account JSON and store the result as a server-side secret; never expose it to the browser.
 
 The sample file also includes deployment-oriented links. If production domains or community links change, update the constants in `components/AppShell.jsx` and `app/page.jsx` as well.
 

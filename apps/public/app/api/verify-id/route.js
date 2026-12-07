@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { envValue } from '@/lib/env';
-import { getGeminiModel } from '@/lib/ai';
+import { generateGeminiContent } from '@/lib/ai';
 import { setStudentName, setStudentNameEdit, getStudentCgpa } from '@/lib/results-data';
 import { isR2Configured, r2PutObject } from '@/lib/r2';
 
@@ -81,39 +81,28 @@ function validateImage(image, label) {
   return null;
 }
 
-async function extractWithGemini(apiKey, prompt, image) {
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/${getGeminiModel()}:generateContent`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-      body: JSON.stringify({
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              { text: prompt },
-              { inline_data: { mime_type: String(image.mimeType).toLowerCase(), data: String(image.imageBase64) } }
-            ]
-          }
-        ],
-        generationConfig: {
-          temperature: 0,
-          maxOutputTokens: 2000,
-          responseMimeType: 'application/json',
-          thinkingConfig: { thinkingBudget: 0 }
-        }
-      }),
-      cache: 'no-store'
-    }
-  );
-
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw Object.assign(new Error(data.error?.message || 'Verification service failed. Try again later.'), { status: 502 });
+async function extractWithGemini(prompt, image) {
+  let rawText = '';
+  try {
+    const response = await generateGeminiContent({
+      contents: [{
+        role: 'user',
+        parts: [
+          { text: prompt },
+          { inlineData: { mimeType: String(image.mimeType).toLowerCase(), data: String(image.imageBase64) } }
+        ]
+      }],
+      config: {
+        temperature: 0,
+        maxOutputTokens: 2000,
+        responseMimeType: 'application/json',
+        thinkingConfig: { thinkingBudget: 0 }
+      }
+    });
+    rawText = String(response.text || '').trim();
+  } catch (error) {
+    throw Object.assign(new Error(error.message || 'Verification service failed. Try again later.'), { status: 502 });
   }
-
-  const rawText = (data.candidates?.[0]?.content?.parts || []).map((part) => part.text || '').join('').trim();
   try {
     return JSON.parse(rawText.replace(/^```(?:json)?/i, '').replace(/```$/, '').trim());
   } catch {
@@ -176,8 +165,8 @@ async function archiveImage(prefix, studentId, image) {
   }
 }
 
-async function verifyGradeCard(apiKey, studentId, gradeCardImage) {
-  const verdict = await extractWithGemini(apiKey, gradeCardExtractionPrompt, gradeCardImage);
+async function verifyGradeCard(studentId, gradeCardImage) {
+  const verdict = await extractWithGemini(gradeCardExtractionPrompt, gradeCardImage);
   if (!verdict.accepted) {
     throw Object.assign(
       new Error(
@@ -238,8 +227,8 @@ export async function POST(request) {
     if (gcError) return NextResponse.json({ error: gcError }, { status: 400 });
   }
 
-  const apiKey = envValue('GEMINI_API_KEY');
-  if (!apiKey) {
+  const useVertex = ['1', 'true', 'yes', 'on'].includes(envValue('GEMINI_USE_VERTEX').toLowerCase());
+  if (!useVertex && !envValue('GEMINI_API_KEY')) {
     return NextResponse.json({ error: 'Verification is not configured on the server.' }, { status: 503 });
   }
   if (!isR2Configured()) {
@@ -261,7 +250,7 @@ export async function POST(request) {
         return NextResponse.json({ error: 'You have already used your one-time name edit. Contact an administrator for further changes.' }, { status: 403 });
       }
 
-      const { gradeCardName } = await verifyGradeCard(apiKey, studentId, gradeCardImage);
+      const { gradeCardName } = await verifyGradeCard(studentId, gradeCardImage);
 
       if (gradeCardName === currentName) {
         return NextResponse.json({ error: 'The grade card shows the same name that is already on your profile — nothing to change.' }, { status: 422 });
@@ -282,7 +271,7 @@ export async function POST(request) {
     }
 
     // --- New-user flow: ID card mandatory, grade card optional ---
-    const idVerdict = await extractWithGemini(apiKey, idExtractionPrompt, idImage);
+    const idVerdict = await extractWithGemini(idExtractionPrompt, idImage);
     if (!idVerdict.accepted) {
       return NextResponse.json(
         {
@@ -312,7 +301,7 @@ export async function POST(request) {
 
     let gradeCardName = null;
     if (gradeCardImage) {
-      const gcResult = await verifyGradeCard(apiKey, studentId, gradeCardImage);
+      const gcResult = await verifyGradeCard(studentId, gradeCardImage);
       gradeCardName = gcResult.gradeCardName;
       if (!namesCompatible(idName, gradeCardName)) {
         return NextResponse.json(

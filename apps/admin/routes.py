@@ -5,6 +5,10 @@ import json
 import re
 import pandas as pd
 import requests
+import base64
+import random
+from google import genai
+from google.oauth2 import service_account
 import io
 import shutil
 import time
@@ -411,12 +415,11 @@ def build_general_portal_context(question):
     return context
 
 def call_gemini_with_context(question, student_context, history=None, max_tokens=2000):
-    api_key = os.environ.get('GEMINI_API_KEY')
-    if not api_key or api_key == 'your_gemini_api_key_here':
-        return None, 'GEMINI_API_KEY is not configured'
-
-    model = get_configured_gemini_model()
-    api_url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent'
+    try:
+        client = build_genai_client()
+    except Exception as error:
+        return None, str(error)
+    models = [get_configured_gemini_model()]
 
     system_instruction_text = f"""
 You are "Results AI" for JNTUK UCEN.
@@ -477,51 +480,74 @@ Provide clear, detailed, and highly factual academic results analysis based on t
         'parts': [{'text': question}]
     })
 
-    gemini_payload = {
-        'systemInstruction': {
-            'parts': [{'text': system_instruction_text.strip()}]
-        },
-        'contents': contents,
-        'generationConfig': {
-            'temperature': 0.1,
-            'topP': 0.95,
-            'maxOutputTokens': max_tokens
-        }
-    }
-
-    try:
-        response = requests.post(
-            api_url,
-            headers={
-                'Content-Type': 'application/json',
-                'x-goog-api-key': api_key
-            },
-            json=gemini_payload,
-            timeout=20
-        )
-        response.raise_for_status()
-        data = response.json()
-        parts = data.get('candidates', [{}])[0].get('content', {}).get('parts', [])
-        answer = '\n'.join(part.get('text', '') for part in parts).strip()
-        if not answer:
-            return None, 'Gemini returned an empty response'
-        return answer, None
-    except requests.HTTPError as error:
-        detail = ''
-        response = error.response
-        if response is not None:
+    last_error = None
+    for model in models:
+        for attempt in range(3):
             try:
-                detail = response.json().get('error', {}).get('message', '')
-            except ValueError:
-                detail = response.text[:300]
-        suffix = f' - {detail}' if detail else ''
-        return None, f'Gemini API request failed: HTTP {response.status_code if response is not None else "unknown"}{suffix}'
-    except requests.RequestException as error:
-        return None, f'Gemini API request failed: {str(error)}'
+                response = client.models.generate_content(
+                    model=model,
+                    contents=contents,
+                    config={
+                        'system_instruction': system_instruction_text.strip(),
+                        'temperature': 0.1,
+                        'top_p': 0.95,
+                        'max_output_tokens': max_tokens,
+                    },
+                )
+                answer = (response.text or '').strip()
+                return (answer, None) if answer else (None, 'Gemini returned an empty response')
+            except Exception as error:
+                last_error = error
+                if not is_transient_ai_error(error) or attempt == 2:
+                    break
+                time.sleep((0.8 * (2 ** attempt)) + random.uniform(0, 0.35))
+    if is_transient_ai_error(last_error):
+        return None, 'The AI model is temporarily busy. Please try again in a minute.'
+    return None, str(last_error or 'The AI model did not return a response.')
+
+
+def build_genai_client():
+    if not env_flag('GEMINI_USE_VERTEX'):
+        api_key = os.environ.get('GEMINI_API_KEY', '').strip()
+        if not api_key or api_key == 'your_gemini_api_key_here':
+            raise RuntimeError('GEMINI_API_KEY is not configured')
+        return genai.Client(api_key=api_key)
+
+    credentials = None
+    encoded = os.environ.get('GOOGLE_CREDENTIALS_BASE64', '').strip()
+    if encoded and not encoded.startswith('your_'):
+        info = json.loads(base64.b64decode(encoded))
+        credentials = service_account.Credentials.from_service_account_info(
+            info, scopes=['https://www.googleapis.com/auth/cloud-platform']
+        )
+    project = (os.environ.get('GOOGLE_CLOUD_PROJECT') or getattr(credentials, 'project_id', None) or '').strip()
+    if not project:
+        raise RuntimeError('GOOGLE_CLOUD_PROJECT is required when GEMINI_USE_VERTEX is enabled.')
+    return genai.Client(
+        vertexai=True,
+        project=project,
+        location=os.environ.get('GOOGLE_CLOUD_LOCATION', 'global'),
+        credentials=credentials,
+    )
+
+
+def env_flag(name):
+    return os.environ.get(name, '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def is_transient_ai_error(error):
+    if error is None:
+        return False
+    status = getattr(error, 'code', None) or getattr(error, 'status_code', None)
+    if callable(status):
+        status = status()
+    return status in (408, 429, 500, 502, 503, 504) or any(
+        phrase in str(error).lower() for phrase in ('429', '500', '502', '503', '504', 'timeout', 'temporarily unavailable', 'resource exhausted')
+    )
 
 
 def get_configured_gemini_model():
-    configured_model = (os.environ.get('GEMINI_MODEL') or '').strip()
+    configured_model = (os.environ.get('GEMINI_MODEL_NAME') or os.environ.get('GEMINI_MODEL') or '').strip()
     model_aliases = {
         'gemini-3-flash': 'gemini-2.5-flash',
     }
