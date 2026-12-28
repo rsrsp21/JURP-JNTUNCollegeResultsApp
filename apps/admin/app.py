@@ -23,6 +23,7 @@ def create_app():
     app.add_url_rule('/api/toppers', view_func=routes.get_toppers)
 
     app.add_url_rule('/api/admin/ingest', methods=['POST'], view_func=routes.admin_ingest_results)
+    app.add_url_rule('/api/admin/report-batches', methods=['GET'], view_func=routes.admin_report_batches)
     app.add_url_rule('/api/admin/generate-reports', methods=['POST'], view_func=routes.admin_generate_reports)
     app.add_url_rule('/api/admin/convert-pdf', methods=['POST'], view_func=routes.admin_convert_pdf)
     app.add_url_rule('/api/admin/csv-files', methods=['GET'], view_func=routes.admin_list_csv_files)

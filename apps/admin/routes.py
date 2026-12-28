@@ -148,8 +148,17 @@ def csv_workspace_prefixes_for_ingest(batches, semester, result_type):
     return prefixes
 
 
+def is_report_input(relative_path):
+    """Report generation reads only the {n}.csv SGPA summaries and the even-numbered supply files."""
+    parts = relative_path.split('/')
+    number, extension = os.path.splitext(parts[-1])
+    if extension != '.csv' or not number.isdigit():
+        return False
+    return len(parts) == 1 or (len(parts) == 2 and int(number) % 2 == 0)
+
+
 @contextmanager
-def r2_csv_workspace(relative_prefixes=None):
+def r2_csv_workspace(relative_prefixes=None, key_filter=None):
     if not is_r2_configured():
         raise RuntimeError('Cloudflare R2 is not configured')
 
@@ -169,7 +178,7 @@ def r2_csv_workspace(relative_prefixes=None):
         if prefixes:
             for prefix in prefixes:
                 local_folder = os.path.join(workspace, *prefix.split('/'))
-                download_prefix_to_folder(f"csv/{prefix}", local_folder)
+                download_prefix_to_folder(f"csv/{prefix}", local_folder, key_filter)
         else:
             download_prefix_to_folder('csv', workspace)
 
@@ -843,6 +852,26 @@ def admin_ingest_results():
         return jsonify({'error': str(e)}), 500
 
 
+def list_report_batches():
+    """Batch years (2021 onwards) that have CSV data in R2."""
+    batches = set()
+    for item in list_r2_csv_files():
+        parts = item.get('path', '').split('/')
+        if len(parts) >= 2 and parts[0] == 'csv' and parts[1].isdigit() and int(parts[1]) >= 2021:
+            batches.add(parts[1])
+    return sorted(batches) or ['2021', '2022', '2023', '2024', '2025']
+
+
+@app.route('/api/admin/report-batches', methods=['GET'])
+def admin_report_batches():
+    if not session.get('logged_in'):
+        return jsonify({'error': 'Unauthorized'}), 401
+    try:
+        return jsonify({'batches': list_report_batches()})
+    except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
 @app.route('/api/admin/generate-reports', methods=['POST'])
 def admin_generate_reports():
     if not session.get('logged_in'):
@@ -856,12 +885,7 @@ def admin_generate_reports():
 
     batches = []
     if batch_year.strip().lower() == 'all':
-        csv_files = list_r2_csv_files()
-        for item in csv_files:
-            parts = item.get('path', '').split('/')
-            if len(parts) >= 2 and parts[0] == 'csv' and parts[1].isdigit() and int(parts[1]) >= 2021:
-                batches.append(parts[1])
-        batches = sorted(list(set(batches)))
+        batches = list_report_batches()
     else:
         try:
             if int(batch_year) < 2021:
@@ -873,9 +897,6 @@ def admin_generate_reports():
     logs = []
     
     try:
-        if not batches:
-            batches = ['2021', '2022', '2023', '2024', '2025']
-
         if report_type == 'toppers':
             for b in batches:
                 ok, msg = generate_toppers_from_r2_merged(b)
@@ -884,7 +905,8 @@ def admin_generate_reports():
                 else:
                     logs.append(f"Toppers Error (Batch {b}): {msg}")
         else:
-            with r2_csv_workspace(batches) as base_path:
+            input_filter = is_report_input if report_type in ['cgpa', 'both'] else None
+            with r2_csv_workspace(batches, input_filter) as base_path:
                 for b in batches:
                     if report_type in ['cgpa', 'both']:
                         cgpa_file, msg1 = merge_all_semesters(b, base_path)
@@ -893,7 +915,7 @@ def admin_generate_reports():
                             if supple_file:
                                 logs.append(f"CGPA Master: Successfully generated and synchronized graduation report for batch {b}.")
                             else:
-                                logs.append(f"CGPA Master: Aggregation succeeded but supplementary calculation failed for batch {b}: {msg2}")
+                                logs.append(f"CGPA Master Error (Batch {b}): Aggregation succeeded but the supplementary/sync step failed: {msg2}")
                         else:
                             logs.append(f"CGPA Master Error (Batch {b}): {msg1}")
                             
@@ -902,7 +924,7 @@ def admin_generate_reports():
                         if output_file:
                             logs.append(f"Toppers: Successfully extracted Hall of Fame and branch rankings for batch {b}.")
                         else:
-                            logs.append(f"Toppers Error (Batch {b}): Failed to generate toppers list.")
+                            logs.append(f"Toppers Error (Batch {b}): {toppers_df}")
                 
         return jsonify({
             'success': True,

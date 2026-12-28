@@ -1,6 +1,7 @@
 import csv
 import copy
 import io
+import json
 import math
 import os
 import time
@@ -655,7 +656,6 @@ def replace_cgpa_from_dataframe(batch_year, dataframe):
             columns=CGPA_INSERT_COLUMNS,
             rows=changed_rows,
             conflict_columns=['student_id'],
-            chunk_size=25,
         )
 
     if stale_rows:
@@ -702,7 +702,6 @@ def insert_missing_cgpa_from_dataframe(batch_year, dataframe):
         table='student_cgpa',
         columns=CGPA_INSERT_COLUMNS,
         rows=rows,
-        chunk_size=25,
     )
     after_count = count_cgpa_rows(batch_year)
     if after_count > before_count:
@@ -759,7 +758,6 @@ def refresh_academic_summaries_for_batch(batch_year, _schema_retry=False, cgpa_r
                 columns=ACADEMIC_SUMMARY_INSERT_COLUMNS,
                 rows=changed_rows,
                 conflict_columns=['student_id'],
-                chunk_size=25,
             )
         if stale_rows:
             _delete_scope_rows_not_in_keys(
@@ -853,7 +851,6 @@ def replace_semester_from_dataframe(batch_year, semester_number, dataframe, is_h
             ],
             rows=changed_rows,
             conflict_columns=['batch_year', 'semester_number', 'student_id', 'subject_code'],
-            chunk_size=75,
         )
     if stale_rows:
         _delete_scope_rows_not_in_keys(
@@ -922,7 +919,6 @@ def insert_missing_semester_from_dataframe(batch_year, semester_number, datafram
             'is_honors_minor', 'sync_token',
         ],
         rows=rows,
-        chunk_size=75,
     )
     after_count = count_semester_rows(batch_year, semester_number)
     if after_count > before_count:
@@ -965,7 +961,6 @@ def replace_toppers_from_dataframe(batch_year, dataframe):
             columns=['batch_year', 'category', 'roll_number', 'cgpa', 'rank_order', 'sync_token'],
             rows=changed_rows,
             conflict_columns=['batch_year', 'category', 'rank_order'],
-            chunk_size=100,
         )
     if stale_rows:
         _delete_scope_rows_not_in_keys(
@@ -1009,7 +1004,6 @@ def insert_missing_toppers_from_dataframe(batch_year, dataframe):
         table='toppers',
         columns=['batch_year', 'category', 'roll_number', 'cgpa', 'rank_order', 'sync_token'],
         rows=rows,
-        chunk_size=100,
     )
     after_count = count_toppers_rows(batch_year)
     if after_count > before_count:
@@ -1326,53 +1320,48 @@ def _reindex_notifications():
         d1_storage.execute('UPDATE notifications SET sort_order = ? WHERE id = ?', [index, row['id']])
 
 
-def _bulk_upsert(table, columns, rows, conflict_columns, chunk_size=50):
-    if not rows:
-        return
-
-    max_sql_variables = 90
-    safe_chunk_size = max(1, min(chunk_size, max_sql_variables // len(columns)))
+def _bulk_upsert(table, columns, rows, conflict_columns):
     update_columns = [column for column in columns if column not in conflict_columns]
     assignments = ', '.join([f'{column} = excluded.{column}' for column in update_columns])
     assignments = f'{assignments}, updated_at = CURRENT_TIMESTAMP'
+    select_sql = _json_rows_select(columns)
 
-    for start in range(0, len(rows), safe_chunk_size):
-        chunk = rows[start:start + safe_chunk_size]
-        placeholders = []
-        params = []
-        for row in chunk:
-            placeholders.append(f"({', '.join(['?'] * len(columns))})")
-            params.extend(row.get(column) for column in columns)
-
+    for payload in _json_row_chunks(columns, rows):
+        # "WHERE true" stops SQLite reading ON CONFLICT as a join constraint.
         sql = f"""
         INSERT INTO {table} ({', '.join(columns)})
-        VALUES {', '.join(placeholders)}
+        {select_sql} WHERE true
         ON CONFLICT({', '.join(conflict_columns)})
         DO UPDATE SET {assignments}
         """
-        d1_storage.execute(sql, params=params, timeout=60)
+        d1_storage.execute(sql, params=[payload], timeout=60)
 
 
-def _bulk_insert_ignore(table, columns, rows, chunk_size=50):
-    if not rows:
-        return
+def _bulk_insert_ignore(table, columns, rows):
+    select_sql = _json_rows_select(columns)
 
-    max_sql_variables = 90
-    safe_chunk_size = max(1, min(chunk_size, max_sql_variables // len(columns)))
-
-    for start in range(0, len(rows), safe_chunk_size):
-        chunk = rows[start:start + safe_chunk_size]
-        placeholders = []
-        params = []
-        for row in chunk:
-            placeholders.append(f"({', '.join(['?'] * len(columns))})")
-            params.extend(row.get(column) for column in columns)
-
+    for payload in _json_row_chunks(columns, rows):
         sql = f"""
         INSERT OR IGNORE INTO {table} ({', '.join(columns)})
-        VALUES {', '.join(placeholders)}
+        {select_sql}
         """
-        d1_storage.execute(sql, params=params, timeout=60)
+        d1_storage.execute(sql, params=[payload], timeout=60)
+
+
+def _json_rows_select(columns):
+    fields = ', '.join(f"json_extract(value, '$[{index}]')" for index in range(len(columns)))
+    return f'SELECT {fields} FROM json_each(?)'
+
+
+def _json_row_chunks(columns, rows, chunk_size=500):
+    # D1 allows only 100 bound parameters per query, so each chunk is bound as
+    # a single JSON array instead of one parameter per cell.
+    for start in range(0, len(rows or []), chunk_size):
+        chunk = rows[start:start + chunk_size]
+        yield json.dumps(
+            [[row.get(column) for column in columns] for row in chunk],
+            allow_nan=False,
+        )
 
 
 def _sync_value(value, numeric=False):
@@ -1438,10 +1427,9 @@ def _delete_scope_rows_not_in_keys(table, scope_sql, scope_params, key_expressio
         )
         return
 
-    placeholders = ', '.join(['?'] * len(desired_keys))
     d1_storage.execute(
-        f'DELETE FROM {table} WHERE {scope_sql} AND {key_expression} NOT IN ({placeholders})',
-        scope_params + list(desired_keys),
+        f'DELETE FROM {table} WHERE {scope_sql} AND {key_expression} NOT IN (SELECT value FROM json_each(?))',
+        scope_params + [json.dumps(list(desired_keys))],
         timeout=60
     )
 

@@ -1337,33 +1337,63 @@
             const batchInput = document.getElementById('reports-batch');
             const typeSelect = document.getElementById('reports-type');
             
-            const formData = new FormData();
-            formData.append('batch_year', batchInput.value);
-            formData.append('report_type', typeSelect.value);
+            const addLog = (type, icon, text) => {
+                const line = document.createElement('div');
+                line.className = `log-line ${type}`;
+                line.innerHTML = `<i class="fas ${icon}"></i> `;
+                line.append(text);
+                reportsConsole.appendChild(line);
+            };
+
+            const requestJson = async (url, options) => {
+                const response = await fetch(url, options);
+                let data;
+                try {
+                    data = await response.json();
+                } catch {
+                    throw new Error(`Server returned HTTP ${response.status} instead of JSON (it may have timed out or restarted)`);
+                }
+                if (!response.ok) throw new Error(data.error || 'Server compilation failed');
+                return data;
+            };
+
+            const submitButton = reportsForm.querySelector('button[type="submit"]');
+            submitButton.disabled = true;
             
             try {
-                const response = await fetch('/api/admin/generate-reports', {
-                    method: 'POST',
-                    body: formData
-                });
-                
-                const data = await response.json();
-                
-                if (!response.ok) {
-                    reportsConsole.innerHTML += `<div class="log-line error"><i class="fas fa-times-circle"></i> Error: ${data.error || 'Server compilation failed'}</div>`;
-                    return;
+                let batches = [batchInput.value.trim()];
+                if (batches[0].toLowerCase() === 'all') {
+                    batches = (await requestJson('/api/admin/report-batches')).batches;
                 }
-                
-                if (data.logs && data.logs.length > 0) {
-                    data.logs.forEach(log => {
-                        reportsConsole.innerHTML += `<div class="log-line success"><i class="fas fa-check-circle"></i> ${log}</div>`;
-                    });
+
+                // One request per batch keeps each one well inside the server timeout.
+                let failed = false;
+                for (const batch of batches) {
+                    const formData = new FormData();
+                    formData.append('batch_year', batch);
+                    formData.append('report_type', typeSelect.value);
+                    try {
+                        const data = await requestJson('/api/admin/generate-reports', { method: 'POST', body: formData });
+                        (data.logs || []).forEach(log => {
+                            const isError = /^(CGPA Master|Toppers) Error/.test(log);
+                            failed = failed || isError;
+                            addLog(isError ? 'error' : 'success', isError ? 'fa-times-circle' : 'fa-check-circle', log);
+                        });
+                    } catch (err) {
+                        failed = true;
+                        addLog('error', 'fa-times-circle', `Batch ${batch}: ${err.message}`);
+                    }
                 }
-                
-                reportsConsole.innerHTML += '<div class="log-line success"><i class="fas fa-star"></i> Data fusion pipelines processed. Portals loaded and up to date!</div>';
-                
+
+                if (failed) {
+                    addLog('error', 'fa-exclamation-circle', 'Finished with errors. Re-run the failed batches.');
+                } else {
+                    addLog('success', 'fa-star', 'Data fusion pipelines processed. Portals loaded and up to date!');
+                }
             } catch (err) {
-                reportsConsole.innerHTML += `<div class="log-line error"><i class="fas fa-exclamation-circle"></i> Connection Error: ${err.message}</div>`;
+                addLog('error', 'fa-exclamation-circle', `Error: ${err.message}`);
+            } finally {
+                submitButton.disabled = false;
             }
         });
 

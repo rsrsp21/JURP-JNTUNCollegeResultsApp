@@ -3,6 +3,7 @@ import pdfplumber
 import re
 import os
 import io
+from collections import Counter
 from utils.portal_db import (
     replace_cgpa_from_dataframe,
     replace_semester_from_dataframe,
@@ -342,7 +343,7 @@ def calculate_supple_appearances(year, base_path):
         return None, "merged_cgpas1.csv not found. Run CGPA merge first."
 
     folders = ['1_1', '1_2', '2_1', '2_2', '3_1', '3_2', '4_1', '4_2']
-    supplementary_dfs = []
+    supplementary_counts = Counter()
 
     for folder in folders:
         folder_path = os.path.join(base_dir, folder)
@@ -353,19 +354,14 @@ def calculate_supple_appearances(year, base_path):
             if file_name.endswith(".csv"):
                 num_part = file_name.split('.')[0]
                 if num_part.isdigit() and int(num_part) % 2 == 0:
-                    supplementary_dfs.append(pd.read_csv(os.path.join(folder_path, file_name)))
+                    ids = pd.read_csv(os.path.join(folder_path, file_name), usecols=['ID'])['ID']
+                    supplementary_counts.update(ids.unique())
 
     merged_df = pd.read_csv(merged_file)
     
-    def get_stars(row):
-        tid = row['ID']
-        count = 0
-        for df in supplementary_dfs:
-            if tid in df['ID'].values:
-                count += 1
-        return '*' * count
-
-    merged_df['Supplementary Appearances'] = merged_df.apply(get_stars, axis=1)
+    merged_df['Supplementary Appearances'] = [
+        '*' * supplementary_counts[student_id] for student_id in merged_df['ID']
+    ]
     
     output_file = os.path.join(base_dir, "merged_cgpas2.csv")
     merged_df.to_csv(output_file, index=False)
@@ -373,6 +369,8 @@ def calculate_supple_appearances(year, base_path):
     # --- Auto Sync CGPA Master Report to Flask Portal ---
     sync_ok, sync_msg = sync_cgpa_to_flask(year, base_path)
     print(f"CGPA Sync Status: {sync_msg}")
+    if not sync_ok:
+        return None, sync_msg
 
     return output_file, "Success"
 
@@ -416,7 +414,9 @@ def get_toppers_list(year, base_path):
     # --- Auto Sync Toppers to Flask Portal ---
     sync_ok, sync_msg = sync_toppers_to_flask(year, base_path)
     print(f"Toppers Sync Status: {sync_msg}")
-    
+    if not sync_ok:
+        return None, sync_msg
+
     return output_file, output_df
 
 

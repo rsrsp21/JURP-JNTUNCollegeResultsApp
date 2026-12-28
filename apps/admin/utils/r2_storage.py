@@ -1,6 +1,8 @@
 import os
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from functools import lru_cache
 from pathlib import PurePosixPath
 
 
@@ -32,6 +34,7 @@ def _endpoint_url():
     return f"https://{os.getenv('R2_ACCOUNT_ID')}.r2.cloudflarestorage.com"
 
 
+@lru_cache(maxsize=1)
 def _client():
     try:
         import boto3
@@ -156,12 +159,12 @@ def write_text_key(path, content, content_type='text/csv; charset=utf-8'):
     return key, len(body)
 
 
-def download_prefix_to_folder(prefix, local_folder):
+def download_prefix_to_folder(prefix, local_folder, key_filter=None):
     client = _client()
     prefix = normalize_key(prefix.strip('/')) or ''
     list_prefix = f"{prefix}/" if prefix else ''
     os.makedirs(local_folder, exist_ok=True)
-    downloaded = []
+    targets = []
 
     paginator = client.get_paginator('list_objects_v2')
     for page in paginator.paginate(Bucket=_bucket(), Prefix=list_prefix):
@@ -175,14 +178,22 @@ def download_prefix_to_folder(prefix, local_folder):
             base = os.path.abspath(local_folder)
             if not (local_path == base or local_path.startswith(base + os.sep)):
                 continue
+            if key_filter and not key_filter(relative):
+                continue
 
             os.makedirs(os.path.dirname(local_path), exist_ok=True)
-            response = client.get_object(Bucket=_bucket(), Key=key)
-            with open(local_path, 'wb') as f:
-                f.write(response['Body'].read())
-            downloaded.append(key)
+            targets.append((key, local_path))
 
-    return downloaded
+    def download(target):
+        key, local_path = target
+        response = client.get_object(Bucket=_bucket(), Key=key)
+        with open(local_path, 'wb') as f:
+            f.write(response['Body'].read())
+        return key
+
+    # Matches boto3's default connection pool size.
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        return list(executor.map(download, targets))
 
 
 def upload_folder_to_prefix(local_folder, prefix, allowed_extensions=None):
